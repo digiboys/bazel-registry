@@ -1,0 +1,129 @@
+# Publish a module release to this registry.
+#
+# Call from a module repository's workflow:
+#
+#   on:
+#     release:
+#       types: [published]
+#     workflow_dispatch:
+#       inputs:
+#         tag_name:
+#           required: true
+#           type: string
+#
+#   jobs:
+#     publish:
+#       uses: digiboys/bazel-registry/.github/workflows/publish.yml@main
+#       with:
+#         tag_name: ${{ inputs.tag_name || github.event.release.tag_name }}
+#       permissions:
+#         contents: write
+#       secrets:
+#         registry_token: ${{ secrets.REGISTRY_TOKEN }}
+#
+# `registry_token` needs read/write Contents and Pull requests access to this
+# repository.
+
+name: publish
+
+on:
+  workflow_call:
+    inputs:
+      tag_name:
+        required: true
+        type: string
+      module_name:
+        description: Module name, if it differs from the repository name
+        required: false
+        type: string
+    secrets:
+      registry_token:
+        required: true
+
+env:
+  TAG: ${{ inputs.tag_name }}
+  MODULE: ${{ inputs.module_name || github.event.repository.name }}
+  REGISTRY: digiboys/bazel-registry
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Upload a release archive: GitHub's generated source archives may change
+  # their checksum.
+  # https://blog.bazel.build/2023/02/15/github-archive-checksum.html
+  archive:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$MODULE-$TAG.tar.gz"
+          git archive --prefix="$MODULE-$TAG/" --output="$archive" "$TAG"
+
+          # If the archive already exists, compare the uncompressed tar, which
+          # doesn't depend on the git version used to compress it.
+          if gh release download "$TAG" --pattern "$archive" --dir existing; then
+            cmp <(gzip -dc "existing/$archive") <(gzip -dc "$archive")
+          else
+            gh release upload "$TAG" "$archive"
+          fi
+
+  pull-request:
+    needs: archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REGISTRY }}
+          token: ${{ secrets.registry_token }}
+          path: registry
+
+      - env:
+          GH_TOKEN: ${{ secrets.registry_token }}
+        run: |
+          version="${TAG#v}"
+          archive="$MODULE-$TAG.tar.gz"
+          url="https://github.com/${{ github.repository }}/releases/download/$TAG/$archive"
+          dir="registry/modules/$MODULE/$version"
+
+          curl -fsSL --output "$archive" "$url"
+          integrity="sha256-$(openssl dgst -sha256 -binary "$archive" | base64)"
+
+          mkdir -p "$dir"
+          # Replace the placeholder version in the first `version = ...`,
+          # which is the one in `module()`.
+          sed '0,/version = "[^"]*"/s//version = "'"$version"'"/' \
+            src/MODULE.bazel > "$dir/MODULE.bazel"
+          cat > "$dir/source.json" <<EOF
+          {
+            "url": "$url",
+            "integrity": "$integrity",
+            "strip_prefix": "$MODULE-$TAG"
+          }
+          EOF
+
+          cd registry
+          branch="$MODULE-$version"
+          # Commit as the token's owner, who also opens the PR.
+          git config user.name "$(gh api user --jq '.name // .login')"
+          git config user.email "$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+          git switch --create "$branch"
+          git add "modules/$MODULE"
+          git commit --message "$MODULE@$version"
+          git push --force origin "$branch"
+          gh pr view "$branch" > /dev/null 2>&1 || gh pr create \
+            --head "$branch" \
+            --title "$MODULE@$version" \
+            --body "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
